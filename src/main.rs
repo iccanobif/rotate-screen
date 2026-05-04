@@ -11,6 +11,7 @@ fn main() -> anyhow::Result<()> {
 #[cfg(target_os = "windows")]
 mod app {
     use anyhow::{bail, Context, Result};
+    use std::env;
     use std::ffi::OsStr;
     use std::io::{self, Write};
     use std::mem::{size_of, zeroed};
@@ -67,9 +68,25 @@ mod app {
         Deg270,
     }
 
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct CliArgs {
+        screen_number: usize,
+        rotation: Rotation,
+    }
+
     impl Rotation {
         fn all() -> [Rotation; 4] {
             [Rotation::Deg0, Rotation::Deg90, Rotation::Deg180, Rotation::Deg270]
+        }
+
+        fn from_menu_number(value: usize) -> Option<Rotation> {
+            match value {
+                1 => Some(Rotation::Deg0),
+                2 => Some(Rotation::Deg90),
+                3 => Some(Rotation::Deg180),
+                4 => Some(Rotation::Deg270),
+                _ => None,
+            }
         }
 
         fn as_raw(self) -> u32 {
@@ -101,6 +118,7 @@ mod app {
     }
 
     pub fn run() -> Result<()> {
+        let cli_args = parse_cli_args()?;
         let displays = list_displays()?;
         if displays.is_empty() {
             bail!("No desktop-attached displays were found.");
@@ -111,12 +129,25 @@ mod app {
             println!("  {}. {}", index + 1, display.summary());
         }
 
-        let selected_display = match prompt_selection("Select a screen", displays.len())? {
-            Some(index) => &displays[index],
-            None => {
-                println!("Cancelled.");
-                return Ok(());
+        let selected_display = match cli_args {
+            Some(args) => {
+                let index = args.screen_number;
+                if !(1..=displays.len()).contains(&index) {
+                    bail!(
+                        "Invalid screen '{}'. Please choose a value between 1 and {}.",
+                        index,
+                        displays.len()
+                    );
+                }
+                &displays[index - 1]
             }
+            None => match prompt_selection("Select a screen", displays.len())? {
+                Some(index) => &displays[index],
+                None => {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            },
         };
 
         println!("\nRotation options for {}:\n", selected_display.display_name());
@@ -125,12 +156,15 @@ mod app {
             println!("  {}. {}", index + 1, rotation.label());
         }
 
-        let selected_rotation = match prompt_selection("Choose the rotation to apply", rotations.len())? {
-            Some(index) => rotations[index],
-            None => {
-                println!("Cancelled.");
-                return Ok(());
-            }
+        let selected_rotation = match cli_args {
+            Some(args) => args.rotation,
+            None => match prompt_selection("Choose the rotation to apply", rotations.len())? {
+                Some(index) => rotations[index],
+                None => {
+                    println!("Cancelled.");
+                    return Ok(());
+                }
+            },
         };
 
         apply_rotation(selected_display, selected_rotation)?;
@@ -141,6 +175,51 @@ mod app {
         );
 
         Ok(())
+    }
+
+    fn parse_cli_args() -> Result<Option<CliArgs>> {
+        parse_cli_args_from(env::args().skip(1))
+    }
+
+    fn parse_cli_args_from<I, S>(args: I) -> Result<Option<CliArgs>>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let args: Vec<String> = args.into_iter().map(|value| value.as_ref().to_string()).collect();
+        if args.is_empty() {
+            return Ok(None);
+        }
+
+        if args.len() != 2 {
+            bail!(
+                "Expected either no arguments or exactly 2 arguments: <screen> <rotation(1-4)>."
+            );
+        }
+
+        let screen_number = args[0]
+            .parse::<usize>()
+            .with_context(|| format!("Invalid screen '{}'. Expected a number.", args[0]))?;
+
+        if screen_number == 0 {
+            bail!("Invalid screen '{}'. Screen numbering starts at 1.", screen_number);
+        }
+
+        let rotation_number = args[1]
+            .parse::<usize>()
+            .with_context(|| format!("Invalid rotation '{}'. Expected a number from 1 to 4.", args[1]))?;
+
+        let rotation = Rotation::from_menu_number(rotation_number).with_context(|| {
+            format!(
+                "Invalid rotation '{}'. Please choose 1, 2, 3, or 4.",
+                rotation_number
+            )
+        })?;
+
+        Ok(Some(CliArgs {
+            screen_number,
+            rotation,
+        }))
     }
 
     fn prompt_selection(prompt: &str, max: usize) -> Result<Option<usize>> {
@@ -332,6 +411,31 @@ mod app {
             assert_eq!(Rotation::from_raw(DMDO_90), Rotation::Deg90);
             assert_eq!(Rotation::from_raw(DMDO_180), Rotation::Deg180);
             assert_eq!(Rotation::from_raw(DMDO_270), Rotation::Deg270);
+        }
+
+        #[test]
+        fn cli_args_none_keeps_interactive_mode() {
+            let parsed = parse_cli_args_from(std::iter::empty::<&str>()).unwrap();
+            assert_eq!(parsed, None);
+        }
+
+        #[test]
+        fn cli_args_parse_screen_and_rotation() {
+            let parsed = parse_cli_args_from(["2", "4"]).unwrap();
+            assert_eq!(
+                parsed,
+                Some(CliArgs {
+                    screen_number: 2,
+                    rotation: Rotation::Deg270,
+                })
+            );
+        }
+
+        #[test]
+        fn cli_args_reject_invalid_rotation() {
+            let error = parse_cli_args_from(["1", "5"]).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(message.contains("Invalid rotation '5'"));
         }
     }
 }
